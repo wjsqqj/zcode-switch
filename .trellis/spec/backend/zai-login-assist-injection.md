@@ -107,6 +107,6 @@ The harness loads the JS straight out of `oauth.rs`, fills the placeholders, and
 
 - Tasks: `.trellis/tasks/10-27-login-assist-tab-switch/` (original requirement + AC source),
   `.trellis/tasks/archive/2026-11/11-27-zai-intl-login-fix/` (zai_cn token + malformed-path correction),
-  `.trellis/tasks/12-06-zai-intl-login-fix/` (国际站手机号/邮箱恢复：upstream 恒 zai、手机号页内优先)
+  `.trellis/tasks/archive/2026-12/12-06-zai-intl-login-fix/` (国际站手机号/邮箱恢复：upstream 恒 zai、手机号页内优先)
 - Relay logic that must not break: `oauth_begin`'s `on_navigation` + `is_login_page` /
   `is_authorize_page` in `src-tauri/src/lib.rs`.
