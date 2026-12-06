@@ -180,7 +180,7 @@ fn run_tray_action(app: AppHandle, action: String) {
         let mut emit_payload = json!({ "action": action });
         let _guard = store_guard();
         let result: Result<serde_json::Value, String> = match action.as_str() {
-            "capture" => store::capture_current(&paths, None).map(|a| json!({ "name": a.name })),
+            "capture" => store::capture_current(&paths, None, false).map(|a| json!({ "name": a.name })),
             "launch" => {
                 let (p, ok) = effective_zcode_path(&paths);
                 if ok { store::launch_zcode(&p).map(|_| json!({})) } else { Err(i18n::trf("err.zcode.path_invalid", &[("p", &p)])) }
@@ -218,9 +218,15 @@ fn app_version(app: AppHandle) -> String {
 }
 
 #[tauri::command]
-async fn capture_current(app: AppHandle, name: Option<String>) -> Result<Account, String> {
+async fn capture_check() -> Result<store::CaptureCheck, String> {
     let _guard = store_guard();
-    let r = store::capture_current(&Paths::detect(), name);
+    store::capture_check(&Paths::detect())
+}
+
+#[tauri::command]
+async fn capture_current(app: AppHandle, name: Option<String>, update_existing: Option<bool>) -> Result<Account, String> {
+    let _guard = store_guard();
+    let r = store::capture_current(&Paths::detect(), name, update_existing.unwrap_or(false));
     rebuild_tray(&app);
     r
 }
@@ -846,7 +852,7 @@ fn close_captcha_window(app: &AppHandle) {
 
 struct PendingOAuth {
     provider: String,
-    /// 本次 flow 的实际上游 provider（`zai` / `zai_cn`）：落库时决定是否换业务令牌。
+    /// 本次 flow 的上游 provider（当前恒等于本地 id）：落库时决定是否换业务令牌。
     upstream: String,
     state: String,
     flow: String,
@@ -895,7 +901,7 @@ async fn oauth_begin(app: AppHandle, provider: String) -> Result<serde_json::Val
     flowlog::log(&flow, "begin", &format!("provider={provider} proxy={}", if use_proxy { "on" } else { "off" }));
     let mid = uuid::Uuid::new_v4().to_string();
     let (p_init, m_init) = (provider.clone(), mid.clone());
-    let init = match tauri::async_runtime::spawn_blocking(move || oauth::init_flow(&p_init, &m_init, use_proxy))
+    let init = match tauri::async_runtime::spawn_blocking(move || oauth::init_flow(&p_init, &m_init))
         .await
     {
         Ok(Ok(v)) => v,
@@ -931,7 +937,8 @@ async fn oauth_begin(app: AppHandle, provider: String) -> Result<serde_json::Val
     // zai：首屏用服务端原始授权端点 /api/oauth/authorize（未登录时它自己 307 到 /auth
     // 建立会话，已登录时直接发码）。不能用 normalize 后的 /auth?... —— 那个页面登录成功后
     // 会把 redirect 拼成 /auth/oauth/authorize，回到登录页形成死循环。
-    // 手机号仍由辅助条按钮引导到 zchat.z.ai/auth，但中国站会话带不回 chat.z.ai（服务端限制）。
+    // 手机号 / 邮箱都由辅助条在 chat.z.ai 页内切换完成：登录会话与本次 flow 同域，
+    // relay 回原始授权端点即可直接发码；不再整页跳中国站（跨域会丢会话）。
     let entry_url = if provider == "zai" {
         init.raw_authorize_url.clone()
     } else {
@@ -1009,7 +1016,7 @@ async fn oauth_begin(app: AppHandle, provider: String) -> Result<serde_json::Val
     // z.ai：邮箱 / 手机号两个表单在同一个登录页上（手机号默认隐藏），页内切换优先，
     // 页面每次加载后注入按钮条，用户随时可切回邮箱登录 / 邮箱注册
     if provider == "zai" {
-        let assist = oauth::zai_email_assist_script(&init.authorize_url, use_proxy);
+        let assist = oauth::zai_email_assist_script(&init.authorize_url);
         let assist_load = assist.clone();
         let flow_load = flow.clone();
         builder = builder.on_page_load(move |wv, payload| {
@@ -1867,6 +1874,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             app_version,
+            capture_check,
             capture_current,
             rename_account,
             delete_account,

@@ -19,23 +19,15 @@ pub const OAUTH_PROVIDERS: &[OAuthProvider] = &[
     OAuthProvider { id: "zai", display: "z.ai（国际站）" },
 ];
 
-/// z.ai 登录的实际上游 provider：
-/// - 未开「授权登录走代理」：走中国站 `zai_cn`（授权入口 `zchat.z.ai`，只支持手机号）。
-/// - 开了代理：走国际站 `zai`（授权入口 `chat.z.ai`，按海外出口 IP 显示邮箱 / Google / GitHub）。
-/// 本地 provider id 仍是 `zai`，账号存储、配置与既有账号都不受影响。
-fn upstream_provider(provider: &str, use_proxy: bool) -> &str {
-    match (provider, use_proxy) {
-        ("zai", false) => "zai_cn",
-        (other, _) => other,
-    }
+/// z.ai 登录的实际上游 provider：本地 provider id 即上游 provider id。
+/// 2026-12 起国际站 `chat.z.ai` 的手机号与邮箱登录都已恢复，不再按代理 / 区域把 `zai`
+/// 改写成中国站 `zai_cn`；代理只决定登录窗口的出网路径。保留这个薄函数是为了让
+/// 「本地 id 与上游 id 一致」这条契约有唯一的改动点和单测锚点。
+fn upstream_provider(provider: &str) -> &str {
+    provider
 }
 
 const REDIRECT_ENC: &str = "zcode%3A%2F%2Foauth%2Fcallback";
-
-/// 手机号登录入口：中国站 `zchat.z.ai/auth`（用户实测可用的手机号登录页）。
-/// 国际站 CLI 授权入口会把中国手机号导向「正在跳转至中国站点」提示页，
-/// 辅助条的手机号按钮直接落到这里完成登录，再由 `lib.rs` 接力回本次 flow 取码。
-pub const ZCHAT_LOGIN_ENTRY_URL: &str = "https://zchat.z.ai/auth";
 
 /// z.ai 登录窗口内的辅助按钮条：手机号 / Google / GitHub / 邮箱登录 / 邮箱注册。
 /// 登录页把「邮箱表单」和「手机号表单」放在同一个页面上（手机号表单默认隐藏），所以按钮一律
@@ -76,9 +68,6 @@ const ZAI_EMAIL_ASSIST_JS: &str = r##"(function () {
   var TOGGLE_MAX = [24, 12];
   var INTENT_KEY = 'zsw_email_assist_intent';
   var BAR_ID = 'zsw-email-assist';
-  // 是否显示邮箱 / 注册 / GitHub / Google 按钮：由「授权登录走代理」开关决定。
-  // 走代理（海外出口）时 z.ai 会显示这些登录方式；国内直连只保留手机号。
-  var SHOW_EXTRA = __ZSW_SHOW_EXTRA__;
   var BTN_STYLE = 'cursor:pointer;border:1px solid rgba(255,255,255,.3);background:rgba(20,20,24,.88);color:#fff;border-radius:999px;padding:6px 12px;font:12px/1 system-ui,sans-serif;white-space:nowrap';
   var norm = function (s) { return (s || '').replace(/\s+/g, '').toLowerCase(); };
   var barEl = function () { return document.getElementById(BAR_ID); };
@@ -283,14 +272,22 @@ const ZAI_EMAIL_ASSIST_JS: &str = r##"(function () {
       return true;
     });
   };
+  // 手机号登录：国际站把手机号做进「Quick Login」的图标按钮（aria-label="Phone Number Login"），
+  // 优先就地切出表单；页内确实没有可切换入口、或人还停在第三方域名时，才整页回本次 flow 的
+  // 授权入口，落地后由 consumePhone 补点。整页跳中国站会把会话建在另一个域，
+  // relay 回 chat.z.ai 时仍是未登录态，必然被弹回登录页。
   var openPhone = function (ev) {
     ev.preventDefault(); ev.stopPropagation();
-    // 手机号登录固定走中国站入口：国际站 / CLI 页面即使能页内切出手机号表单，
-    // 那条链路仍会把中国手机号导向「正在跳转至中国站点」提示页，所以一律整页跳转。
-    // 只有已经落在目标入口且目标表单可见时才提示，不再重复跳转。
-    if (/^zchat\.z\.ai$/i.test(location.hostname)
-        && location.pathname === '/auth'
-        && formShown('phone')) { hint(LBL.alreadyPhone); return; }
+    if (!ZAI_HOST) { goEntry(PHONE_INTENT_KEY, '1', PHONE_ENTRY, 'phone'); return; }
+    if (formShown('phone')) { hint(LBL.alreadyPhone); return; }
+    if (switchPhone()) {
+      // 表单是异步渲染的，等它在页内真正可见再收工；轮询名与 consumePhone 的 phone 分开，避免互相去重
+      poll('phoneswitch', 20, 300, function () {
+        if (formShown('phone')) { clearFlag(PHONE_INTENT_KEY); return true; }
+        return false;
+      });
+      return;
+    }
     goEntry(PHONE_INTENT_KEY, '1', PHONE_ENTRY, 'phone');
   };
   var consumePhone = function () {
@@ -382,12 +379,10 @@ const ZAI_EMAIL_ASSIST_JS: &str = r##"(function () {
       return b;
     };
     wrap.appendChild(mkBtn(LBL.phone, openPhone));
-    if (SHOW_EXTRA) {
-      wrap.appendChild(mkBtn(LBL.google, clickProvider(['google'], 'button[class*="ButtonContinueWithGoogle"]', GOOGLE_ENTRY)));
-      wrap.appendChild(mkBtn(LBL.github, clickProvider(['github'], 'button[class*="ButtonContinueWithGithub"]', GITHUB_ENTRY)));
-      wrap.appendChild(mk(LBL.login, false));
-      wrap.appendChild(mk(LBL.signup, true));
-    }
+    wrap.appendChild(mkBtn(LBL.google, clickProvider(['google'], 'button[class*="ButtonContinueWithGoogle"]', GOOGLE_ENTRY)));
+    wrap.appendChild(mkBtn(LBL.github, clickProvider(['github'], 'button[class*="ButtonContinueWithGithub"]', GITHUB_ENTRY)));
+    wrap.appendChild(mk(LBL.login, false));
+    wrap.appendChild(mk(LBL.signup, true));
     var t = document.createElement('div');
     t.setAttribute('data-hint', '1');
     t.setAttribute('style', 'opacity:0;transition:opacity .2s;background:rgba(20,20,24,.9);color:#fff;border-radius:6px;padding:5px 9px;font:11px/1.2 system-ui,sans-serif');
@@ -464,14 +459,15 @@ const ZAI_EMAIL_ASSIST_JS: &str = r##"(function () {
   boot();
 })();"##;
 
-pub fn zai_email_assist_script(entry_url: &str, show_extra: bool) -> String {
+pub fn zai_email_assist_script(entry_url: &str) -> String {
     let lit = |s: String| serde_json::Value::String(s).to_string();
     ZAI_EMAIL_ASSIST_JS
-        .replace("__ZSW_PHONE_ENTRY__", &lit(ZCHAT_LOGIN_ENTRY_URL.to_string()))
+        // 手机号与邮箱都回本次 flow 的 CLI 授权入口：登录在同一个 chat.z.ai 站点上完成，
+        // 会话才能被后续 relay 复用；旧版手机号跳 zchat.z.ai 会跨域丢会话。
+        .replace("__ZSW_PHONE_ENTRY__", &lit(entry_url.to_string()))
         // 邮箱 / 注册回跳也走本次 flow 的 CLI 授权入口：它自带邮箱表单，登录后直接回调 zcode。
         // 旧版用官网入口（client_lS94 → z.ai/login/callback）会落在不同子域，接力取码被服务端弹回。
         .replace("__ZSW_ENTRY__", &lit(entry_url.to_string()))
-        .replace("__ZSW_SHOW_EXTRA__", if show_extra { "true" } else { "false" })
         .replace("__ZSW_LABEL_EMAIL_LOGIN__", &lit(crate::i18n::tr("login.assist.email")))
         .replace("__ZSW_LABEL_PHONE_LOGIN__", &lit(crate::i18n::tr("login.assist.phone")))
         .replace("__ZSW_LABEL_GOOGLE_LOGIN__", &lit(crate::i18n::tr("login.assist.google")))
@@ -484,8 +480,16 @@ pub fn zai_email_assist_script(entry_url: &str, show_extra: bool) -> String {
 
 #[cfg(test)]
 mod assist_tests {
-    use super::zai_email_assist_script;
+    use super::{upstream_provider, zai_email_assist_script};
     use crate::i18n::{tr_lang, Lang};
+
+    /// 上游 provider 与本地 provider id 必须一致：`zai` 一旦再被映射成 `zai_cn`，
+    /// 登录窗口就会打开中国站，国际站的手机号 / 邮箱入口全部失效（见 2026-12-06 修复）。
+    #[test]
+    fn upstream_provider_is_identity() {
+        assert_eq!(upstream_provider("zai"), "zai");
+        assert_eq!(upstream_provider("bigmodel"), "bigmodel");
+    }
 
     /// 注入脚本的占位符必须全部替换掉，且按钮 / 提示文案在中英文表里都齐备
     /// （tr_lang 未命中会原样返回 key，英文表缺 key 时会回退成中文，所以再按 ASCII 方向校一次）。
@@ -508,13 +512,17 @@ mod assist_tests {
                 assert!(!v.is_empty(), "{lang:?} 文案 {key} 为空");
                 assert_eq!(v.is_ascii(), lang == Lang::En, "{key} 的 {lang:?} 文案不对：{v}");
             }
-            let js = zai_email_assist_script("https://chat.z.ai/auth?client_id=cli-test&x=1", false);
+            let entry = "https://chat.z.ai/auth?client_id=cli-test&x=1";
+            let js = zai_email_assist_script(entry);
             assert!(!js.contains("__ZSW_"), "{lang:?} 注入脚本有未替换的占位符");
-            assert!(js.contains("https://zchat.z.ai/auth"), "{lang:?} 手机号入口未指向 zchat.z.ai/auth");
-            // 同页表单判定 / 第三方域名收敛 / 页内切换 / 去重轮询，缺一个就是本次改动回归
-            for token in ["ZAI_HOST", "formShown", "switchPhone", "switchEmail", "poll(", "autoAgree", "我已阅读并同意", "SHOW_EXTRA"] {
+            // 手机号入口必须是本次 flow 的授权入口；再落回中国站就会跨域丢会话
+            assert!(js.contains(entry), "{lang:?} 手机号入口未指向本次 flow 的授权入口");
+            assert!(!js.contains("zchat.z.ai"), "{lang:?} 注入脚本仍指向中国站 zchat.z.ai");
+            // 同页表单判定 / 第三方域名收敛 / 页内切换 / 整页兜底 / 去重轮询，缺一个就是本次改动回归
+            for token in ["ZAI_HOST", "formShown", "switchPhone", "phoneswitch", "switchEmail", "poll(", "autoAgree", "我已阅读并同意"] {
                 assert!(js.contains(token), "{lang:?} 注入脚本缺少 {token}");
             }
+            assert!(!js.contains("SHOW_EXTRA"), "{lang:?} 注入脚本仍有 SHOW_EXTRA 分支");
         }
     }
 }
@@ -537,7 +545,7 @@ pub struct FlowInit {
     /// 服务端原始 authorize_url（/api/oauth/authorize），首屏直接用它：未登录服务端 307 到登录页，
     /// 已登录直接发码，避免 normalize 后的 /auth 页面把 redirect 拼成 /auth/oauth/authorize 死循环。
     pub raw_authorize_url: String,
-    /// 本次 flow 的实际上游 provider（`zai` 或 `zai_cn`）：落库时要据此决定是否换业务令牌。
+    /// 本次 flow 的上游 provider（当前恒等于本地 id；保留字段是为了落库时能判断是否换业务令牌）。
     pub upstream_provider: String,
     pub state: String,
     pub poll_url: String,
@@ -552,12 +560,12 @@ pub fn new_poll_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn init_flow(provider: &str, mid: &str, use_proxy: bool) -> Result<FlowInit, String> {
-    init_flow_at(FLOW_INIT_URL, provider, mid, use_proxy)
+pub fn init_flow(provider: &str, mid: &str) -> Result<FlowInit, String> {
+    init_flow_at(FLOW_INIT_URL, provider, mid)
 }
 
-fn init_flow_at(url: &str, provider: &str, mid: &str, use_proxy: bool) -> Result<FlowInit, String> {
-    let upstream = upstream_provider(provider, use_proxy);
+fn init_flow_at(url: &str, provider: &str, mid: &str) -> Result<FlowInit, String> {
+    let upstream = upstream_provider(provider);
     let poll_token = new_poll_token();
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
@@ -1040,7 +1048,7 @@ pub fn extract_access_token(provider: &str, raw: &Value) -> Option<String> {
     let data = raw.get("data")?;
     match provider {
         "bigmodel" => data.get("bigmodel").and_then(&pick).or_else(|| pick(data)),
-        // zai 走中国站 zai_cn 的 OAuth 流程，回调字段可能是 zai_cn 或 zai
+        // zai 的回调字段在不同区域下可能是 zai_cn 或 zai，两者都认
         "zai" | "zai_cn" => data
             .get("zai_cn")
             .or_else(|| data.get("zai"))
@@ -1152,8 +1160,9 @@ pub fn resolve_biz_api_key(base: &str, auth: &str, require_secret: bool) -> Opti
 }
 
 pub fn resolve_zai_business_token(zai_access_token: &str) -> Option<String> {
-    // zai 走中国站（zai_cn）OAuth：access token 必须用中国站业务登录端点换取，
-    // 国际站 api.z.ai 会返回 "Z.ai user information is invalid"。国际站端点作为兜底。
+    // 先试中国站端点：国内网络下它响应最快，但它只认中国区 token，国际站 token 会返回
+    // "z.ai 用户信息异常"；失败后落到官方全球区端点 api.z.ai（zaiProviderAdapter 的契约端点）。
+    // 两者都失败说明该账号被服务端判回中国区，应改走 zai_cn / BigModel 链路，不要静默降级。
     resolve_zai_business_token_at(ZAI_CN_BUSINESS_LOGIN_URL, zai_access_token)
         .or_else(|| resolve_zai_business_token_at(ZAI_BUSINESS_LOGIN_URL, zai_access_token))
 }

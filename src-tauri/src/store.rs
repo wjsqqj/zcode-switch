@@ -741,7 +741,49 @@ pub fn unique_name(accounts: &[Account], base: &str) -> String {
     format!("{base} {}", Uuid::new_v4().simple())
 }
 
-pub fn capture_current(paths: &Paths, name: Option<String>) -> Result<Account, String> {
+#[derive(Serialize)]
+pub struct CaptureCheck {
+    pub exists: bool,
+    /// true 表示凭证与已存账号完全一致（无需更新），false 表示同一账号但快照已过期
+    pub same: bool,
+    pub id: Option<String>,
+    pub name: Option<String>,
+}
+
+/// 检查当前登录是否已存在已保存的同账号（hash 或身份匹配），供前端在保存前询问是否更新凭证
+pub fn capture_check(paths: &Paths) -> Result<CaptureCheck, String> {
+    let none = CaptureCheck { exists: false, same: false, id: None, name: None };
+    let Some(live) = read_live(paths)? else { return Ok(none) };
+    if !is_logged_in(&live) {
+        return Ok(none);
+    }
+    let hash = canonical_hash(&live);
+    let accounts = list_accounts(paths)?;
+    if let Some(i) = accounts.iter().position(|a| a.hash == hash) {
+        return Ok(CaptureCheck {
+            exists: true,
+            same: true,
+            id: Some(accounts[i].id.clone()),
+            name: Some(accounts[i].name.clone()),
+        });
+    }
+    let live_id = zcrypto::account_identity(&live, &paths.home);
+    if identity_has_signal(&live_id) {
+        if let Some(i) = accounts.iter().position(|a| {
+            identity_matches(&live_id, &zcrypto::account_identity(&a.credentials, &paths.home))
+        }) {
+            return Ok(CaptureCheck {
+                exists: true,
+                same: false,
+                id: Some(accounts[i].id.clone()),
+                name: Some(accounts[i].name.clone()),
+            });
+        }
+    }
+    Ok(none)
+}
+
+pub fn capture_current(paths: &Paths, name: Option<String>, update_existing: bool) -> Result<Account, String> {
     let live = read_live(paths)?.ok_or(tr("err.live.no_creds_file"))?;
     if !is_logged_in(&live) {
         return Err(tr("err.live.no_credentials"));
@@ -749,6 +791,9 @@ pub fn capture_current(paths: &Paths, name: Option<String>) -> Result<Account, S
     let hash = canonical_hash(&live);
     let accounts = list_accounts(paths)?;
     if let Some(i) = find_same_login(&live, &hash, &accounts, &paths.home) {
+        if update_existing {
+            return update_account_from_live(paths, &accounts[i].id);
+        }
         return Err(trf("err.live.dup_saved", &[("name", &accounts[i].name)]));
     }
     let config = snapshot_config_from_live(paths);

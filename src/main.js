@@ -457,8 +457,30 @@ const actions = {
 
   async capture() {
     await guard(async () => {
+      const chk = await invoke("capture_check");
+      if (chk.exists && !chk.same) {
+        // 同一账号但已存凭证是旧快照：询问是否用当前最新凭证原地更新，避免下次切换要重登
+        openConfirmModal({
+          kind: "warn",
+          icon: "refresh",
+          title: t("m.captureDupTitle", { name: chk.name }),
+          desc: t("m.captureDupDesc"),
+          yesLabel: t("m.captureDupYes"),
+          onYes: () => actions.doCaptureUpdate(),
+        });
+        return;
+      }
       const r = await invoke("capture_current", { name: null });
       toast(t("m.toastSaved", { name: r.name }), "ok", t("m.toastSavedDetail"));
+      await refresh(); render();
+      enrollAccounts();
+    });
+  },
+
+  async doCaptureUpdate() {
+    await guard(async () => {
+      const r = await invoke("capture_current", { name: null, updateExisting: true });
+      toast(t("m.toastSynced", { name: r.name }), "ok", t("m.toastSyncedDetail"));
       await refresh(); render();
       enrollAccounts();
     });

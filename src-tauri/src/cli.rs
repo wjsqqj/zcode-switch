@@ -88,7 +88,7 @@ pub fn run(args: &[String]) -> (String, i32) {
         }
         "capture" => {
             let name = flag(rest, "--name");
-            match capture_current(&paths, name) {
+            match capture_current(&paths, name, false) {
                 Ok(a) => ok(json!({ "id": a.id, "name": a.name })),
                 Err(e) => return (err(&e), 1),
             }
