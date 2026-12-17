@@ -32,9 +32,10 @@ jobs:
             }
             const lock = require("./package-lock.json");
             if (lock.version !== expected || lock.packages[""].version !== expected) throw new Error("npm lockfile version must match the tag");
+            const cargo = require("node:fs").readFileSync("src-tauri/Cargo.toml", "utf8");
+            const cargoVersion = (cargo.match(/^version = "([^"]+)"/m) || [])[1];
+            if (cargoVersion !== expected) throw new Error("Cargo.toml version must match the tag, found " + cargoVersion);
           ' "$version"
-          cargo_version=$(sed -n 's/^version = "\\([^"]*\\)"$/\\1/p' src-tauri/Cargo.toml | head -n 1)
-          test "$cargo_version" = "$version"
 
           metadata=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft || true)
           if [[ -z "$metadata" ]]; then
