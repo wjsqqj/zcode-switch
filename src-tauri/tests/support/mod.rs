@@ -179,8 +179,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, BTreeMap<St
     }
     body.truncate(content_length);
     Some((
-        // 去掉 query
-        path.split('?').next().unwrap_or(&path).to_string(),
+        path,
         headers,
         String::from_utf8_lossy(&body).to_string(),
     ))

@@ -4,23 +4,71 @@ on:
   push:
     tags: ['v*']
 
+permissions:
+  contents: read
+
 jobs:
+  prepare:
+    name: Prepare release draft
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      release-id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create draft for the pushed tag
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          node -e '
+            const expected = process.argv[1];
+            for (const file of ["package.json", "src-tauri/tauri.conf.json"]) {
+              if (require("./" + file).version !== expected) throw new Error(file + " version must match the tag");
+            }
+            const lock = require("./package-lock.json");
+            if (lock.version !== expected || lock.packages[""].version !== expected) throw new Error("npm lockfile version must match the tag");
+          ' "$version"
+          cargo_version=$(sed -n 's/^version = "\\([^"]*\\)"$/\\1/p' src-tauri/Cargo.toml | head -n 1)
+          test "$cargo_version" = "$version"
+
+          metadata=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft || true)
+          if [[ -z "$metadata" ]]; then
+            notes=$(mktemp)
+            awk -v tag="$GITHUB_REF_NAME" '
+              /^## / {
+                if (found) exit
+                if (index($0, "## " tag) == 1) found = 1
+                next
+              }
+              found { print }
+            ' CHANGELOG.md > "$notes"
+            test -s "$notes"
+            args=(--draft --verify-tag --title "Z·SWITCH $GITHUB_REF_NAME" --notes-file "$notes")
+            if [[ "$GITHUB_REF_NAME" == *-beta* ]]; then args+=(--prerelease); fi
+            gh release create "$GITHUB_REF_NAME" "${args[@]}"
+            metadata=$(gh release view "$GITHUB_REF_NAME" --json databaseId,isDraft)
+          fi
+          jq -e '.isDraft' <<< "$metadata" > /dev/null
+          echo "id=$(jq -r .databaseId <<< "$metadata")" >> "$GITHUB_OUTPUT"
+
   build:
-    name: Build & Release (${{ matrix.os }})
+    name: Build (${{ matrix.os }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
-
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             bundles: nsis
-          # GitHub 已于 2026-11-02 退役 macOS 14 镜像（macos-14 / macos-14-large / macos-14-xlarge），
-          # 使用会直接报 "The configuration 'macos-14-arm64-us-default' is not supported"。
-          # 只占一个 macOS runner：arm64 正常构建，x64 在同一 job 里交叉编译后上传，
-          # 避免两个 macOS job 同时排队导致第二个被 GitHub 取消。
+          # Build both Mac architectures on one runner to avoid a second runner queue.
           - os: macos-15
             bundles: dmg
           - os: ubuntu-22.04
@@ -40,8 +88,6 @@ jobs:
           node-version: 20
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
 
       - name: Add macOS x64 Rust target
         if: runner.os == 'macOS'
@@ -54,133 +100,99 @@ jobs:
       - name: Install frontend deps
         run: npm ci
 
-      - name: Build Tauri & upload release assets
+      - name: Build Tauri and upload installers to the draft
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          releaseId: ${{ needs.prepare.outputs.release-id }}
           tagName: ${{ github.ref_name }}
-          releaseName: 'Z·SWITCH ${{ github.ref_name }}'
-          releaseBody: |
-            ## 本次更新（v1.7.7-Z.EMAIL）
+          releaseDraft: true
+          args: --bundles ${{ matrix.bundles }}
 
-            ### 修复：z.ai 国际站手机号 / 邮箱登录恢复
-
-            - 登录固定走国际站 chat.z.ai：不再按「授权登录走代理」改写成中国站 zai_cn，代理开关只决定登录窗口出网路径
-            - 手机号登录改为页内切换（Quick Login 图标按钮），不再整页跳 zchat.z.ai 导致 relay 弹回登录页
-            - 邮箱 / 注册 / Google / GitHub 入口常驻，不再由代理开关隐藏
-
-            ### 升级：套餐 / 活动探测版本号 4.0.0 → 4.1.2
-
-            - `CLIENT_APP_VERSION` 与内置快照 `known-latest.json` 同步官方 manifest 最新 4.1.2，避免新版活动 / 套餐按版本被过滤
-
-            ### 新增：重复账号可原地更新凭证
-
-            - 同一账号再次保存时提示「更新凭证」，用当前最新凭证覆盖旧存档，之后切回无需重新登录
-
-            ### 已知限制
-
-            - 中国区账号若被服务端判回中国区，国际站 access_token 换业务令牌可能失败（日志 `z.ai 用户信息异常`），需走 BigModel 入口
-
-            ### 上一版（v1.7.6）主要内容
-
-            - z.ai 手机号登录恢复可用（zai_cn 的 access_token 直接落库）；活动 / 套餐探测版本升级到 4.0.0
-
-            ### 上一版（v1.7.5）主要内容
-
-            ### 新增：macOS 原生 Liquid Glass 界面（感谢 @245678000000）
-
-            - **玻璃侧栏**：主窗改为侧栏布局，侧栏由 `NSGlassEffectView` / `NSVisualEffectView` 挂在 WKWebView 下方，取样桌面与后方窗口；WebView 内对应区域镂空，不做二次绘制
-            - **工具栏胶囊**：刷新 / 活动按钮收进浮动胶囊（取样窗口底色）；标题栏与胶囊区域支持拖动窗口
-            - **设置窗外框**：设置窗口同样改为透明 + Overlay 标题栏，外观跟随系统深浅色切换
-            - **平台隔离**：原生调用由 `#[cfg(target_os = "macos")]` 与前端 `IS_MAC` 双重保护，Windows / Linux 保持原有布局与主题；`src/mac.css` 全部选择器限定在 `html.mac` 下
-
-            ### 新增：活动诊断日志与一键导出
-
-            - 每次刷新 / 探测活动都会写一行结构化摘要（`acct` 掩码、上报版本、token 来源、`preview` 与 `marketing` 的 HTTP 状态 / 业务码 / 条数、`transport`、耗时），便于对比「别人刷不出、我能刷出」的两端差异
-            - 设置页新增「导出诊断日志」：一键保存脱敏 JSON（版本诊断、账号摘要、最近刷新记录、日志尾部）；CLI 支持 `--cli diag` 直接打印
-            - 导出双保险脱敏：采集阶段只写掩码 id 与数字，导出前再把 `Bearer` 令牌与长 hex/uuid 打码，不包含令牌、完整设备号、完整账号 id
-
-            ### 其他
-
-            - 修复非 macOS 目标下玻璃帧结构体的 `dead_code` 告警，`cargo check` 恢复零告警
-
-            ### 上一版（v1.7.4）主要内容
-
-            - 生效时间只认 `entitlements.effective_at`，不再用活动开始时间冒充；文案兜底标注来源并统一带年份
-            - 领取历史落盘时间并按 `userId` 匹配，退出重登不丢已领取记录；`billing/current` 为空时用 `billing/balance` 的 Start Plan 推断「已领取」
-            - preview 404 静默为「今日未投放」、preview 失败降级到 `marketing/touch`；活动面板空态给出渠道 / 版本 / 投放窗口诊断
-            - `zcode.z.ai` 请求改为 curl(Schannel) 优先 + ureq(native-tls) 兜底，2xx 空 body 视为传输失败自动换通道
-            - 版本保鲜三兜底：常量 3.17.2、changelog TTL 6h、启动与首次刷新缺失同步、安装包内置 `known-latest.json` 快照
-
-            ## 关于本项目
-
-            本项目基于 [pjpv/zcode-switch](https://github.com/pjpv/zcode-switch) 原开源的基础上增加的功能如下：
-
-            - 添加 z.ai 邮箱登录支持和界面增强
-            - 实现 zai 登录接力机制：先通过官网登录页建立会话，再跳转到授权端点获取令牌
-            - 在 OAuth 流程中添加邮箱辅助功能，注入 JavaScript 按钮条供用户切换邮箱登录/注册
-            - 添加页面导航监控和 URL 轮询机制，确保登录完成后正确接力到授权页面
-            - 邮箱与手机号表单在同一页面上，按钮条按「当前可见表单」做页内切换，跨第三方页时靠 URL fragment 携带切换意图
-
-            见 [README](https://github.com/${{ github.repository }}/blob/main/README.md) 了解完整功能。
-
-            ## 下载
-
-            - **Windows**：`*_x64-setup.exe` 安装包（推荐）／`*_portable.exe` 便携版
-            - **macOS**：`*_aarch64.dmg`（Apple 芯片）／`*_x64.dmg`（Intel 芯片）
-            - **Linux**：`*.deb`／`*.AppImage`
-
-            ## 未签名提示
-
-            - Windows：SmartScreen 选「更多信息 → 仍要运行」
-            - macOS：Gatekeeper 右键打开
-            - Linux：AppImage 需 `chmod +x`
-
-            SHA-256 校验和见各 `checksums-*.txt`。
-          releaseDraft: false
-          # 本 fork 的正式版本带 -Z.EMAIL 后缀，需要标成 Latest；只有 -beta 才是预发布
-          #（预发布会被 GitHub 排除在 Latest 之外，所以 Latest 必须 prerelease=false）
-          prerelease: ${{ contains(github.ref_name, '-beta') }}
-          makeLatest: 'true'
-          args: --bundles ${{ matrix.bundles }} ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }}
-
-      # 在同一个 macOS runner 里补 x64 dmg，避免第二个 macOS job 排队被取消。
-      - name: Build macOS x64 dmg
+      - name: Build and upload macOS x64 dmg
         if: runner.os == 'macOS'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           npm run tauri build -- --bundles dmg --target x86_64-apple-darwin
-          gh release upload "$GITHUB_REF_NAME" src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg --clobber
+          dmg="src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/zcode-switch_${GITHUB_REF_NAME#v}_x64.dmg"
+          gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
 
-      - name: Upload portable exe + checksums (windows)
+      - name: Upload Windows portable executable
         if: runner.os == 'Windows'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          cp "src-tauri/target/release/zcode-switch.exe" "zcode-switch_${VER}_portable.exe"
-          SETUP=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe | head -1)
-          sha256sum "zcode-switch_${VER}_portable.exe" "$SETUP" | sed 's| .*/| |' > "checksums-Windows-${GITHUB_REF_NAME}.txt"
-          gh release upload "$GITHUB_REF_NAME" "zcode-switch_${VER}_portable.exe" "checksums-Windows-${GITHUB_REF_NAME}.txt" --clobber
+          set -euo pipefail
+          portable="zcode-switch_${GITHUB_REF_NAME#v}_portable.exe"
+          cp src-tauri/target/release/zcode-switch.exe "$portable"
+          gh release upload "$GITHUB_REF_NAME" "$portable" --clobber
 
       - name: Upload checksums
-        if: runner.os != 'Windows'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TGT="${{ matrix.rust_target }}"
-          [ -n "$TGT" ] || TGT="native"
-          # macOS 预装的是 shasum，没有 GNU sha256sum（否则 xargs 直接 No such file）
-          if command -v sha256sum >/dev/null 2>&1; then
-            HASH=(sha256sum)
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bundle=src-tauri/target/release/bundle
+          case "$RUNNER_OS" in
+            Windows)
+              files=("$bundle/nsis/zcode-switch_${version}_x64-setup.exe" "zcode-switch_${version}_portable.exe")
+              hash=(sha256sum)
+              ;;
+            macOS)
+              files=("$bundle/dmg/zcode-switch_${version}_aarch64.dmg" "src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/zcode-switch_${version}_x64.dmg")
+              hash=(shasum -a 256)
+              ;;
+            Linux)
+              files=("$bundle/deb/zcode-switch_${version}_amd64.deb" "$bundle/appimage/zcode-switch_${version}_amd64.AppImage")
+              hash=(sha256sum)
+              ;;
+          esac
+          checksums="checksums-${RUNNER_OS}-${GITHUB_REF_NAME}.txt"
+          "${hash[@]}" "${files[@]}" | sed 's| .*/|  |' > "$checksums"
+          gh release upload "$GITHUB_REF_NAME" "$checksums" --clobber
+
+  publish:
+    name: Publish verified release
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release-id }}
+    steps:
+      - name: Verify all release assets and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          jq_query='.[] | select(.state == "uploaded" and .size > 0) | .name'
+          assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets" --jq "$jq_query")
+          required=(
+            "zcode-switch_${version}_x64-setup.exe"
+            "zcode-switch_${version}_portable.exe"
+            "zcode-switch_${version}_aarch64.dmg"
+            "zcode-switch_${version}_x64.dmg"
+            "zcode-switch_${version}_amd64.deb"
+            "zcode-switch_${version}_amd64.AppImage"
+            "checksums-Windows-${GITHUB_REF_NAME}.txt"
+            "checksums-macOS-${GITHUB_REF_NAME}.txt"
+            "checksums-Linux-${GITHUB_REF_NAME}.txt"
+          )
+          for file in "${required[@]}"; do
+            grep -Fxq "$file" <<< "$assets" || { echo "::error::Missing release asset $file"; exit 1; }
+          done
+
+          if [[ "$GITHUB_REF_NAME" == *-beta* ]]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false --verify-tag
           else
-            HASH=(shasum -a 256)
+            gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease=false --latest --verify-tag
           fi
-          find src-tauri/target -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) -print0 \
-            | xargs -0 "${HASH[@]}" | sed 's| .*/| |' > "checksums-${RUNNER_OS}-${TGT}-${GITHUB_REF_NAME}.txt"
-          gh release upload "$GITHUB_REF_NAME" "checksums-${RUNNER_OS}-${TGT}-${GITHUB_REF_NAME}.txt" --clobber

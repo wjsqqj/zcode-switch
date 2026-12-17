@@ -468,6 +468,7 @@ async fn claim_start(
         if auto.unwrap_or(false) && risk::is_cooling(&paths, &id) {
             return Err(i18n::tr("err.risk.cooling_auto"));
         }
+        changelog::ensure_fresh(&paths.home);
         let plans = claim::collect_claimable_plans(
             &paths.home,
             &acc.credentials,

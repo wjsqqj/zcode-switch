@@ -15,6 +15,16 @@ fn mock_account(mid: &str) -> (TempHome, serde_json::Value) {
     (home, creds)
 }
 
+fn assert_current_client_version(headers: &std::collections::BTreeMap<String, String>) {
+    let reported = headers.get("x-zcode-app-version").expect("missing client version header");
+    let parse = |version: &str| {
+        version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let snapshot: serde_json::Value =
+        serde_json::from_str(include_str!("../resources/known-latest.json")).unwrap();
+    assert!(parse(reported) >= parse(snapshot["version"].as_str().unwrap()));
+}
+
 #[test]
 fn preview_parses_plans_and_entitlements() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -136,7 +146,9 @@ fn probe_only_touches_marketing_and_writes_no_history() {
     del_env("ZCODE_API_BASE");
 
     assert_eq!(plans.len(), 1, "应解析出 1 条活动");
-    let paths: Vec<String> = mock.requests().iter().map(|r| r.path.clone()).collect();
+    let requests = mock.requests();
+    assert_current_client_version(&requests[0].headers);
+    let paths: Vec<String> = requests.iter().map(|r| r.path.clone()).collect();
     assert!(paths.iter().any(|p| p.contains("/marketing/touch")), "必须请求 marketing：{paths:?}");
     assert!(
         paths.iter().all(|p| !p.contains("/billing/")),
@@ -500,10 +512,9 @@ fn preview_requests_carry_identity_headers() {
             req.headers.keys().collect::<Vec<_>>()
         );
     }
-    assert!(
-        !req.headers.get("x-zcode-app-version").unwrap().is_empty(),
-        "X-ZCode-App-Version 不能为空（版本门槛会过滤活动）"
-    );
+    assert_current_client_version(&req.headers);
+    let version = req.headers["x-zcode-app-version"].as_str();
+    assert!(req.path.contains(&format!("app_version={version}")));
     assert!(req.body.is_empty(), "GET 请求不应有 body，实际：{}", req.body);
 }
 
@@ -539,6 +550,7 @@ fn claim_post_sends_plan_id_and_captcha_headers() {
         Some("cn"),
         "验证码地区必须成套发送（缺失会导致 3007）"
     );
+    assert_current_client_version(&req.headers);
     let body: serde_json::Value = serde_json::from_str(&req.body).expect("claim body 必须是 JSON");
     let obj = body.as_object().expect("claim body 必须是对象");
     assert_eq!(obj.len(), 1, "body 只允许 plan_id，实际：{}", req.body);

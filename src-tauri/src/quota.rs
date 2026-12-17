@@ -21,9 +21,9 @@ pub const QUOTA_LIMIT_URL: &str = "https://open.bigmodel.cn/api/monitor/usage/qu
 pub const SUBSCRIPTION_URL: &str = "https://open.bigmodel.cn/api/biz/subscription/list";
 pub const BILLING_BALANCE_URL: &str = "https://zcode.z.ai/api/v1/zcode-plan/billing/balance";
 /// 最新已知的官方客户端版本（无 ZCode 安装 / 离线 / changelog 拉取失败时的兜底）。
-/// 2026-12-06 升到 4.1.2：官方 manifest 与本机 ZCode（4.1.2.11125）同证。
+/// 2026-12-17：与官方更新日志中的最新正式版 4.2.1 同步。
 /// 活动 / 套餐按 `X-ZCode-App-Version` 与 `app_version` 下发，常量落后会导致被过滤。
-pub const CLIENT_APP_VERSION: &str = "4.1.2";
+pub const CLIENT_APP_VERSION: &str = "4.2.1";
 
 pub(crate) fn client_platform() -> String {
     let os = crate::zcrypto::node_platform_for(std::env::consts::OS);
@@ -145,7 +145,7 @@ pub(crate) fn zcode_app_version() -> String {
 /// 只靠「探测 + 常量」时，旧构建在「缓存从未成功拉取」的情况下会退回过期常量，
 /// 这正是活动被版本门槛过滤的唯一窗口；内置快照把这一层也堵上。
 pub(crate) fn zcode_app_version_for(home: &std::path::Path) -> String {
-    let mut v = detected_app_version();
+    let mut v = pick_app_version(&detected_app_version());
     for cand in [bundled_latest(), crate::changelog::cached_latest(home)]
         .into_iter()
         .flatten()
