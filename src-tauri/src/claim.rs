@@ -430,8 +430,8 @@ pub fn probe_marketing_only(
     creds: &Value,
     config: Option<&Value>,
     device_mid: Option<String>,
-) -> Vec<ClaimPlan> {
-    marketing_touch_plans(home, creds, config, device_mid)
+) -> (Result<Vec<ClaimPlan>, String>, HttpMeta) {
+    marketing_touch_result(home, creds, config, device_mid)
 }
 
 /// 营销触达通道：新版活动（客户端弹窗/banner）只经 marketing/touch 下发，billing/preview 不返回。
@@ -454,10 +454,20 @@ pub fn marketing_touch_plans_meta(
     config: Option<&Value>,
     device_mid: Option<String>,
 ) -> (Vec<ClaimPlan>, HttpMeta) {
-    let mut meta = HttpMeta::default();
-    let fail = |m: &HttpMeta, detail: &str| -> (Vec<ClaimPlan>, HttpMeta) {
+    let (result, meta) = marketing_touch_result(home, creds, config, device_mid);
+    (result.unwrap_or_default(), meta)
+}
+
+fn marketing_touch_result(
+    home: &Path,
+    creds: &Value,
+    config: Option<&Value>,
+    device_mid: Option<String>,
+) -> (Result<Vec<ClaimPlan>, String>, HttpMeta) {
+    let mut meta = HttpMeta { code: -1, ..HttpMeta::default() };
+    let fail = |m: &HttpMeta, detail: &str| {
         flowlog::log("claim", "marketing-fail", detail);
-        (Vec::new(), m.clone())
+        (Err(detail.to_string()), m.clone())
     };
     let secret = zcrypto::default_secret(home);
     let token = match claim_token(creds, config, &secret) {
@@ -488,46 +498,39 @@ pub fn marketing_touch_plans_meta(
     if code != 0 {
         return fail(&meta, &format!("code {code}"));
     }
-    let mut payloads: Vec<ClaimPlan> = Vec::new();
-    let mut button_ids: Vec<String> = Vec::new();
-    for d in v
-        .pointer("/data/deliveries")
-        .and_then(|d| d.as_array())
-        .map(|a| a.as_slice())
-        .unwrap_or(&[])
-    {
-        let before = payloads.len();
-        walk_marketing_delivery(d, &mut payloads, &mut button_ids);
-        // 同一个 delivery 内扫出的 plan 共享该 delivery 的活动元数据（来源一致才可靠）
-        let meta = campaign_meta_from_delivery(d);
-        for p in payloads.iter_mut().skip(before) {
-            if p.campaign.is_none() {
-                p.campaign = Some(meta.clone());
+    let Some(deliveries) = v.pointer("/data/deliveries").and_then(Value::as_array) else {
+        return fail(&meta, "marketing: missing deliveries array");
+    };
+    let mut payloads = Vec::new();
+    let mut fallback = Vec::new();
+    for delivery in deliveries {
+        let mut plans = Vec::new();
+        let mut button_ids = Vec::new();
+        walk_marketing_delivery(delivery, &mut plans, &mut button_ids);
+        let campaign = campaign_meta_from_delivery(delivery);
+        for plan in &mut plans {
+            if plan.campaign.is_none() {
+                plan.campaign = Some(campaign.clone());
             }
         }
-    }
-    let missing: Vec<String> = button_ids
-        .iter()
-        .filter(|id| !payloads.iter().any(|p| &p.plan_id == *id))
-        .cloned()
-        .collect();
-    for id in missing {
-        payloads.push(ClaimPlan {
-            plan_id: id.clone(),
-            name: id,
+        payloads.extend(plans);
+        fallback.extend(button_ids.into_iter().map(|id| ClaimPlan {
+            name: id.clone(),
+            plan_id: id,
             description: String::new(),
             priority: 0,
             grants: vec![],
             grant_items: vec![],
             effective_at: None,
-            campaign: None,
-        });
+            campaign: Some(campaign.clone()),
+        }));
     }
-    let mut out: Vec<ClaimPlan> = payloads;
-    out.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.plan_id.cmp(&b.plan_id)));
-    out.dedup_by(|a, b| a.plan_id == b.plan_id);
-    meta.count = out.len();
-    (out, meta)
+    payloads.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.plan_id.cmp(&b.plan_id)));
+    payloads.extend(fallback);
+    let mut seen = std::collections::HashSet::new();
+    payloads.retain(|plan| seen.insert(plan.plan_id.clone()));
+    meta.count = payloads.len();
+    (Ok(payloads), meta)
 }
 
 fn collect_strings(v: &Value, keys: &[&str], out: &mut Vec<String>) {
@@ -874,7 +877,9 @@ pub fn collect_claimable_plans_diag(
                 (Vec::new(), Some(e), None)
             }
         };
-    let (extra, marketing_meta) = marketing_touch_plans_meta(home, creds, config, Some(device_mid));
+    let (marketing, marketing_meta) = marketing_touch_result(home, creds, config, Some(device_mid));
+    let marketing_empty = marketing.as_ref().is_ok_and(Vec::is_empty);
+    let extra = marketing.unwrap_or_default();
     // 两通道都没货且 preview 有错 → 保留既有报错体验（不吞真实故障）
     if plans.is_empty() && extra.is_empty() {
         if let Some(e) = &preview_error {
@@ -883,7 +888,7 @@ pub fn collect_claimable_plans_diag(
     }
     let diag = ClaimDiag {
         preview_empty: plans.is_empty(),
-        marketing_empty: extra.is_empty(),
+        marketing_empty,
         preview_error,
         preview: preview_meta,
         marketing: Some(marketing_meta),

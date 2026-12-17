@@ -1120,6 +1120,7 @@ input:focus-visible,
   border-radius: 14px;
 }
 .act-title { font-size: 15px; font-weight: 600; color: var(--ink); }
+.act-probe-status { color: var(--ink-dim); font-size: 12px; }
 .act-list { overflow: auto; display: flex; flex-direction: column; gap: 12px; }
 .act-group-head {
   margin-bottom: 6px;

@@ -385,19 +385,38 @@ pub(crate) fn in_sandbox() -> bool {
 #[cfg(windows)]
 const ZCODE_IMAGE: &str = "ZCode.exe";
 
-/// 取所有 ZCode 进程 PID（Electron 主进程与渲染/GPU 子进程映像名相同）。
+/// Electron 的主进程和子进程使用同一个映像名。
 #[cfg(windows)]
-fn zcode_pids() -> Vec<u32> {
-    let filter = format!("IMAGENAME eq {ZCODE_IMAGE}");
-    let out = no_window("tasklist")
-        .args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"])
-        .output();
-    let Ok(o) = out else { return Vec::new() };
-    String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .filter_map(|l| l.split("\",\"").nth(1))
-        .filter_map(|s| s.trim_matches('"').parse::<u32>().ok())
-        .collect()
+fn zcode_pids() -> std::io::Result<Vec<u32>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut pids = Vec::new();
+        let mut found = Process32FirstW(snapshot, &mut entry);
+        while found != 0 {
+            let end = entry.szExeFile.iter().position(|unit| *unit == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if name.eq_ignore_ascii_case(ZCODE_IMAGE) {
+                pids.push(entry.th32ProcessID);
+            }
+            found = Process32NextW(snapshot, &mut entry);
+        }
+        let error = std::io::Error::last_os_error();
+        CloseHandle(snapshot);
+        if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            Ok(pids)
+        } else {
+            Err(error)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -405,7 +424,7 @@ pub fn zcode_running() -> bool {
     if in_sandbox() {
         return false;
     }
-    !zcode_pids().is_empty()
+    zcode_pids().is_ok_and(|pids| !pids.is_empty())
 }
 
 #[cfg(not(windows))]
@@ -434,7 +453,11 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 fn wait_zcode_exit(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if !zcode_running() {
+        #[cfg(windows)]
+        let exited = zcode_pids().is_ok_and(|pids| pids.is_empty());
+        #[cfg(not(windows))]
+        let exited = !zcode_running();
+        if exited {
             return true;
         }
         let now = Instant::now();
@@ -447,8 +470,8 @@ fn wait_zcode_exit(timeout: Duration) -> bool {
 
 /// Windows 托盘图标归属枚举的上下文。
 #[cfg(windows)]
-struct TrayCleanup {
-    pids: Vec<u32>,
+struct TrayCleanup<'a> {
+    pids: &'a [u32],
     removed: usize,
 }
 
@@ -456,7 +479,7 @@ struct TrayCleanup {
 unsafe extern "system" fn tray_cleanup_proc(hwnd: isize, lparam: isize) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-    let ctx = &mut *(lparam as *mut TrayCleanup);
+    let ctx = &mut *(lparam as *mut TrayCleanup<'_>);
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if ctx.pids.contains(&pid) {
@@ -472,26 +495,27 @@ unsafe extern "system" fn tray_cleanup_proc(hwnd: isize, lparam: isize) -> i32 {
 unsafe fn remove_tray_icons_of(hwnd: isize) -> usize {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconGetRect, Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW,
         NOTIFYICONIDENTIFIER,
     };
 
     let mut removed = 0usize;
-    // Electron 的 uID 是内部常量（实测为 3），不同版本可能变化，故按区间探测而非写死。
-    for uid in 0u32..64 {
+    // Electron 的常见 uID 直接删除：图标在折叠区时不依赖屏幕坐标。
+    // 其他 uID 仍按范围探测，避免改变其他进程的托盘项。
+    const ELECTRON_TRAY_UID: u32 = 3;
+    for uid in std::iter::once(ELECTRON_TRAY_UID).chain((0u32..64).filter(|uid| *uid != ELECTRON_TRAY_UID)) {
         let mut ident: NOTIFYICONIDENTIFIER = std::mem::zeroed();
         ident.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
         ident.hWnd = hwnd;
         ident.uID = uid;
         let mut rect: RECT = std::mem::zeroed();
-        if Shell_NotifyIconGetRect(&ident, &mut rect) != 0 {
+        if uid != ELECTRON_TRAY_UID && Shell_NotifyIconGetRect(&ident, &mut rect) != 0 {
             continue; // 该 uID 没有图标
         }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = uid;
-        nid.uFlags = NIF_ICON;
         if Shell_NotifyIconW(NIM_DELETE, &nid) != 0 {
             removed += 1;
         }
@@ -499,18 +523,22 @@ unsafe fn remove_tray_icons_of(hwnd: isize) -> usize {
     removed
 }
 
-/// 强杀前先替 ZCode 摘掉它自己的托盘图标，返回摘掉的数量。
+/// 强杀前先摘掉目标 PID 的托盘图标。EnumWindows 不包含 message-only 窗口。
 #[cfg(windows)]
-fn remove_zcode_tray_icons() -> usize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
-
-    let pids = zcode_pids();
-    if pids.is_empty() {
-        return 0;
-    }
+fn remove_zcode_tray_icons(pids: &[u32]) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, HWND_MESSAGE};
     let mut ctx = TrayCleanup { pids, removed: 0 };
+    let state = &mut ctx as *mut TrayCleanup<'_> as isize;
     unsafe {
-        EnumWindows(Some(tray_cleanup_proc), &mut ctx as *mut TrayCleanup as isize);
+        EnumWindows(Some(tray_cleanup_proc), state);
+        let mut hwnd = 0;
+        loop {
+            hwnd = FindWindowExW(HWND_MESSAGE, hwnd, std::ptr::null(), std::ptr::null());
+            if hwnd == 0 {
+                break;
+            }
+            tray_cleanup_proc(hwnd, state);
+        }
     }
     ctx.removed
 }
@@ -520,20 +548,19 @@ pub fn kill_zcode() -> Result<bool, String> {
     if in_sandbox() {
         return Ok(true);
     }
-    if !zcode_running() {
+    let pids = zcode_pids().map_err(|err| err.to_string())?;
+    if pids.is_empty() {
         return Ok(true);
     }
-    // ZCode 是 Electron 应用且「关闭 = 最小化到托盘」：实测既不响应 WM_CLOSE（taskkill 不带 /F
-    // 只投递信号，进程不退），也不响应 WM_QUERYENDSESSION / WM_ENDSESSION，因此没有可用的优雅
-    // 退出通道，只能强杀。强杀会让它来不及调 Shell_NotifyIcon(NIM_DELETE)，通知区留下「幽灵图标」
-    // （悬停才消失，每次切换 +1）。因此这里先按 hwnd + uID 替它调 NIM_DELETE 摘掉图标，再强杀。
-    let removed = remove_zcode_tray_icons();
-    if removed == 0 {
-        eprintln!("[zsw] 未找到 ZCode 托盘图标（可能本来就无图标或窗口类变更），本次强杀可能残留幽灵图标");
+    // ZCode 将关闭窗口解释成最小化。先注销托盘图标，再结束同一批 PID，
+    // 避免用映像名匹配并结束扫描后才出现、还未注销图标的实例。
+    let removed = remove_zcode_tray_icons(&pids);
+    crate::flowlog::log("zcode", "tray-cleanup", &format!("pids={} removed={removed}", pids.len()));
+    let mut args = vec!["/F".to_string()];
+    for pid in pids {
+        args.extend(["/PID".to_string(), pid.to_string()]);
     }
-    let _ = no_window("taskkill")
-        .args(["/F", "/IM", ZCODE_IMAGE])
-        .output();
+    no_window("taskkill").args(args).output().map_err(|err| err.to_string())?;
     Ok(wait_zcode_exit(FORCED_EXIT_TIMEOUT))
 }
 
@@ -1815,5 +1842,47 @@ mod tests {
             "无 userId 的老记录不得被其他账号命中"
         );
         let _ = fs::remove_dir_all(&paths.home);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tray_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows Explorer session"]
+    fn removes_hidden_icon_from_message_only_window() {
+        use windows_sys::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_STATE, NIM_ADD, NIM_DELETE, NIS_HIDDEN,
+            NOTIFYICONDATAW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, LoadIconW, HWND_MESSAGE, IDI_APPLICATION,
+        };
+
+        let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0,
+                std::ptr::null(),
+            );
+            assert_ne!(hwnd, 0);
+            let mut icon: NOTIFYICONDATAW = std::mem::zeroed();
+            icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            icon.hWnd = hwnd;
+            icon.uID = 3;
+            icon.uFlags = NIF_ICON | NIF_STATE;
+            icon.dwState = NIS_HIDDEN;
+            icon.dwStateMask = NIS_HIDDEN;
+            icon.hIcon = LoadIconW(0, IDI_APPLICATION);
+            let added = Shell_NotifyIconW(NIM_ADD, &icon);
+            let removed = remove_zcode_tray_icons(&[std::process::id()]);
+            let leftover = Shell_NotifyIconW(NIM_DELETE, &icon);
+            DestroyWindow(hwnd);
+
+            assert_ne!(added, 0, "Explorer must register the synthetic fixture");
+            assert_eq!(removed, 1);
+            assert_eq!(leftover, 0);
+        }
     }
 }

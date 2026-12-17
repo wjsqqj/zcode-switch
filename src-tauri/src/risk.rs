@@ -4,6 +4,9 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+static RISK_STATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 上游风控（3012 / unusual activity）退避状态机，参数取自 zcode2api 实测结论：
 /// 3012 是频道级瞬时频控，数小时自愈——不能硬禁用，用指数退避 + 7 天窗口衰减。
@@ -67,6 +70,7 @@ pub(crate) fn cooling_remaining_secs(paths: &Paths, account_id: &str) -> i64 {
 /// 记录一次风控命中：7 天窗口内累计，指数退避（900s × 2ⁿ⁻¹ 封顶 24h），
 /// 窗口内累计 4 次升级为 24h 长冷却。冷却到期自动恢复（无需人工介入）。
 pub(crate) fn record_strike(paths: &Paths, account_id: &str) {
+    let _guard = RISK_STATE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let mut state = read_state(paths);
     let now = now_ms();
     let entry = state.get(account_id).cloned().unwrap_or(Value::Null);

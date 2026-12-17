@@ -25,6 +25,12 @@ pub const CLIENT_APP_VERSION: &str;          // 最新已知 ZCode 客户端版�
 
 ## 3. Contracts
 
+### 后台活动探测
+
+- Rust 后台任务串行执行 `marketing/touch`。设置开启后补查会话内尚未检查的账号；隐藏主窗口不影响调度。关闭设置后不再发起下一次请求。
+- 只有成功解析的 `deliveries` 数组能更新活动列表，空数组表示零命中。失败和冷却保留上一份成功结果，到期后重试。发现一个有效活动不会暂停该账号后续的常规探测。
+- 托盘始终使用同一个图标。新活动触发短暂闪烁，之后保留红点。查看活动时恢复原图标并取消余下的动画更新。
+
 ### marketing/touch 请求
 
 - Method: `GET https://zcode.z.ai/api/v1/marketing/touch?seq=0`

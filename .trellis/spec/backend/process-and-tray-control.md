@@ -37,15 +37,15 @@ ZCode 是 Electron 应用（`D:\java\ZCode`，`app.asar` + `resources\tray_icon.
 
 流程（`store::kill_zcode()`，Windows）：
 
-1. `zcode_pids()`：`tasklist /FI "IMAGENAME eq ZCode.exe" /FO CSV /NH` 取全部 PID（Electron 多进程同名）。
-2. `EnumWindows` 遍历顶层窗口，凡 `GetWindowThreadProcessId` 命中上述 PID 的窗口都进入探测（不看类名）。
-3. 对每个窗口遍历 `uID = 0..64`，`Shell_NotifyIconGetRect` 命中即调 `Shell_NotifyIcon(NIM_DELETE)` 摘除（Electron 实测 `uID = 3`，但不同版本可能变化，故按区间探测而非写死）。
-4. `taskkill /F /IM ZCode.exe` 强杀，`wait_zcode_exit(8s)` 轮询确认退出。
+1. `zcode_pids()` 通过 Tool Help 快照获取 Electron 主进程和子进程的 PID。
+2. 枚举普通顶层窗口和 `HWND_MESSAGE` 下的消息窗口，按进程 PID 确认图标归属。
+3. 对已知 Electron uID 3 直接调用 `Shell_NotifyIcon(NIM_DELETE)`，不依赖图标屏幕坐标；其他 uID 继续用 `Shell_NotifyIconGetRect` 探测。
+4. 使用同一批 PID 强杀并等待 ZCode 退出，再由调用方按设置重启。
 
 关键点：
 
 - 摘图标必须发生在强杀**之前**；杀完再摘要么 hwnd 已失效、要么幽灵已生成。
-- 摘不到图标（`removed == 0`，窗口类变更或 ZCode 本来无图标）时 `eprintln!` 留痕，然后照常强杀。
+- `flowlog` 记录 `zcode/tray-cleanup`，包括进程数及注销图标数量。
 - 非 Windows 保留「SIGTERM → 5s → SIGKILL」：macOS/Linux 的 SIGTERM 是真正的退出信号，Electron 会走 `will-quit` 销毁托盘图标。
 
 ## 5. Contracts
@@ -53,13 +53,13 @@ ZCode 是 Electron 应用（`D:\java\ZCode`，`app.asar` + `resources\tray_icon.
 ```rust
 // src-tauri/src/store.rs
 const ZCODE_IMAGE: &str = "ZCode.exe";               // Windows 映像名
-fn zcode_pids() -> Vec<u32>;                         // tasklist CSV 第二列
+fn zcode_pids() -> std::io::Result<Vec<u32>>;        // 进程快照
 pub fn zcode_running() -> bool;                      // = !zcode_pids().is_empty()
 const FORCED_EXIT_TIMEOUT: Duration = 8s;            // 强杀后硬等待
 const EXIT_POLL_INTERVAL: Duration = 200ms;          // 存活轮询
 #[cfg(not(windows))] const GRACEFUL_EXIT_TIMEOUT: Duration = 5s; // 仅 SIGTERM 路径使用
 fn wait_zcode_exit(timeout: Duration) -> bool;       // true = 已退出
-fn remove_zcode_tray_icons() -> usize;               // Windows：强杀前摘图标，返回摘掉数量
+fn remove_zcode_tray_icons(pids: &[u32]) -> usize;               // Windows：强杀前摘图标，返回摘掉数量
 pub fn kill_zcode() -> Result<bool, String>;         // Ok(true)=已退出 / Ok(false)=超时 / Err
 ```
 
@@ -68,15 +68,18 @@ pub fn kill_zcode() -> Result<bool, String>;         // Ok(true)=已退出 / Ok(
 
 ## 6. Known Limits
 
-- 只能摘「当前还挂在 ZCode 进程窗口上」的图标；ZCode 升级后若注册方式变化（探测全部落空），`removed == 0` 会退化为旧行为（强杀 + 幽灵），并有 `eprintln!` 留痕可查。
+- 只能摘「当前还挂在 ZCode 进程窗口上」的图标；ZCode 升级后若注册方式变化（探测全部落空），`removed == 0` 会退化为旧行为（强杀 + 幽灵），可查看 `zcode/tray-cleanup` 日志。
 - 历史遗留幽灵图标不处理：所有权已丢失，无法可靠删除，悬停即被 explorer 回收。
-- 摘图标与强杀之间理论上存在竞态（ZCode 若在此窗口期重建图标则摘不到），实测窗口 < 50ms，可忽略。
+- 若 ZCode 在注销与结束进程之间重新注册图标，仍可能残留。
 
 ## 7. Verification
 
 ```powershell
 # 编译门禁
 cd src-tauri; cargo check
+
+# 已登录 Explorer 的 Windows 会话中，测试消息窗口持有的折叠图标
+cargo test --lib windows_tray_tests -- --ignored
 
 # 沙箱冒烟：不触碰真实 ZCode，应输出 {"killed": true, "ok": true}
 $env:ZCODE_SWITCH_HOME="$env:TEMP\zsw-sandbox"; cargo run --quiet -- --cli kill

@@ -131,7 +131,8 @@ fn probe_only_touches_marketing_and_writes_no_history() {
     ]);
     set_env("ZCODE_API_BASE", &mock.base);
     let (home, creds) = mock_account("mprobe");
-    let plans = claim::probe_marketing_only(home.path(), &creds, None, None);
+    let (result, _) = claim::probe_marketing_only(home.path(), &creds, None, None);
+    let plans = result.expect("marketing probe");
     del_env("ZCODE_API_BASE");
 
     assert_eq!(plans.len(), 1, "应解析出 1 条活动");
@@ -358,6 +359,30 @@ fn marketing_empty_deliveries_and_error_silent() {
     del_env("ZCODE_API_BASE");
     assert!(empty.is_empty());
     assert!(errored.is_empty(), "marketing 失败必须静默为空");
+}
+
+#[test]
+fn activity_probe_distinguishes_empty_success_from_failed_queries() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let mock = MockUpstream::start(vec![Route::json(
+        "/api/v1/marketing/touch",
+        vec![
+            (200, r#"{"code":0,"data":{"deliveries":[]}}"#),
+            (200, r#"{"code":0,"data":{}}"#),
+            (200, r#"{"code":3012,"msg":"unusual activity"}"#),
+        ],
+    )]);
+    set_env("ZCODE_API_BASE", &mock.base);
+    let (home, creds) = mock_account("activity");
+    let (empty, _) = claim::probe_marketing_only(home.path(), &creds, None, None);
+    let (invalid, _) = claim::probe_marketing_only(home.path(), &creds, None, None);
+    let (limited, meta) = claim::probe_marketing_only(home.path(), &creds, None, None);
+    del_env("ZCODE_API_BASE");
+
+    assert!(empty.unwrap().is_empty());
+    assert!(invalid.unwrap_err().contains("deliveries"));
+    assert!(limited.unwrap_err().contains("3012"));
+    assert_eq!(meta.code, 3012);
 }
 
 #[test]

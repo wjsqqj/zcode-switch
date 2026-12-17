@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { esc, toast, openPwModal, openConfirmModal, openProviderModal, openActivityModal, activityToast, installDelegation, dismissSplash } from "./ui.js";
+import { esc, toast, openPwModal, openConfirmModal, openProviderModal, openActivityModal, updateActivityModal, activityToast, installDelegation, dismissSplash } from "./ui.js";
 import { ic } from "./icons.js";
 import { init, t, has, lang, localeTag, stripErr } from "./i18n.js";
 import { IS_MAC, initGlass } from "./glass.js";
@@ -25,18 +25,10 @@ let refreshTicker = null;
 
 // 活动中心：已探测到的活动（accountId -> ClaimPlan[]，含 campaign 元数据）
 let activities = {};
-const KNOWN_KEY = "zsw-activity-known";
 const SEEN_KEY = "zsw-activity-seen";
-const PROBE = {
-  baseMs: 20 * 60_000,        // 活跃窗口内轮次基准
-  jitterMs: 5 * 60_000,       // + U(0,5min)
-  acctDelayMs: 5 * 60_000,    // 每个账号独立再取 U(0,5min) 延迟
-  acctGapMs: 60 * 60_000,     // 账号级最小间隔
-  perAcctDaily: 20,           // 每账号每日配额
-  lowGapMs: 3 * 3600_000,     // 12:00–16:00 与达配额后的间隔
-  reqGapMs: [20_000, 90_000], // 串行请求间隔
-};
-let probe = { timer: null, nextAt: 0, running: false, roundRunning: false, lastAt: {}, done: {}, day: "", baselineDay: "", lastSummary: null };
+const probeRevisions = new Map();
+let lastProbeAttempt = null;
+let claimedProbeQueue = Promise.resolve();
 
 // plan_id -> 活动元数据（campaign_id / 展示位 / 文案 / 时间窗）。
 // 服务端只在 marketing delivery 上带 campaign_id，而「已领取」条目来自 billing/current（没有该字段）；
@@ -83,22 +75,11 @@ function upsertPlanMeta(plans) {
 
 /// 「新活动」提示：窗口标题（任务栏悬停可见）+ 托盘 tooltip（托盘悬停可见）。
 /// Toast 在便携版上不可靠，这两处是系统级可见性兜底。
-function setActivityTip(text) {
+function setActivityTip(text, updateTray = true) {
   const shown = text ? text.slice(0, 60) : null;
-  try {
-    getCurrentWindow().setTitle(shown ? `Z·SWITCH · ${shown}` : "Z·SWITCH");
-  } catch { /* 忽略 */ }
-  invoke("set_activity_tip", { tip: shown })
+  getCurrentWindow().setTitle(shown ? `Z·SWITCH · ${shown}` : "Z·SWITCH").catch(() => {});
+  if (updateTray) invoke("set_activity_tip", { tip: shown })
     .catch((e) => logProbe(`tray tip error: ${stripErr(e)}`));
-}
-
-/// 托盘图标交替闪烁（Windows 托盘无闪烁 API，由后端切图标模拟）。
-/// times=0 → 持续闪烁，直到用户点开活动详情（openActivity / 托盘菜单）才停止。
-function flashTray(times = 0) {
-  invoke("tray_flash", { times }).catch((e) => logProbe(`tray flash error: ${stripErr(e)}`));
-}
-function stopTrayFlash() {
-  invoke("tray_flash_stop").catch(() => {});
 }
 
 let notifyGranted = null;
@@ -301,7 +282,7 @@ async function refresh() {
   state = await invoke("get_state");
   if (state?.language) init(state.language);
   loadVersionStatus();
-  maybeStartProbe();
+  await syncActivityProbe();
   startReminderTicker();
 }
 
@@ -429,30 +410,13 @@ const actions = {
 
   dismissErrBar() { clearRenderError(); },
 
-  // 活动详情：accountId 传入时先展示该账号，未命中则回退到全量列表。
-  // 手动打开视为显式意图：已开启探测时后台补探一次（30s 节流，绕过静默期）。
   async openActivity(accountId) {
-    stopTrayFlash(); // 用户已查看活动，停止持续闪烁
-    setActivityTip(null); // 用户已查看活动，清掉标题/托盘提示
-    if (!versionInfo) await loadVersionStatus();
-    if (state?.activity_probe && !probe.running && Date.now() - (probe.manualAt || 0) > 30_000) {
-      probe.manualAt = Date.now();
-      const ids = shuffle((state?.accounts || []).map((a) => a.id)).slice(0, 2);
-      if (ids.length) probeOnce(ids, true).catch(() => {});
+    setActivityTip(null);
+    openActivityModal({ ...activityModalData(), focusAccount: accountId });
+    if (!versionInfo) {
+      await loadVersionStatus();
+      updateActivityModal(activityModalData());
     }
-    const rows = activityRows();
-    const mine = accountId ? rows.filter((r) => r.accountId === accountId) : [];
-    // 空列表也要打开面板：空态里要说明「为什么没有」（服务端未下发 / 版本 / 官方客户端限制）
-    openActivityModal({ rows: mine.length ? mine : rows, focusAccount: accountId, version: versionInfo, diag: activityDiag });
-  },
-
-  // 手动刷新时强制探测一次（绕过静默期，用户显式意图）
-  async probeActivityNow() {
-    if (probe.running) { toast(t("m.refreshBusyRunning"), "warn"); return; }
-    const ids = (state?.accounts || []).map((a) => a.id).slice(0, 2);
-    if (!ids.length) return;
-    await probeOnce(ids, true);
-    actions.openActivity();
   },
 
   async capture() {
@@ -1012,16 +976,6 @@ async function effectiveClaimTick() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const rand = (a, b) => a + Math.floor(Math.random() * (b - a));
-function shuffle(list) {
-  const a = [...list];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-}
-
 // 活动汇总：可领（claimable）/ 已领取（claimed，含待生效）/ 已过期（expired）
 function activityRows() {
   const now = Date.now();
@@ -1084,6 +1038,7 @@ function activityRows() {
       if (e.accountId !== a.id) continue;
       if (liveIds.has(e.planId) || claimedIds.has(e.planId)) continue;
       const expired = !!e.endsAt && e.endsAt < now;
+      if (!expired && !e.claimedHint && !isMarked(a.id, e.planId)) continue;
       const eff = resolveEffective({ effective_at: e.effectiveAt }, { body: e.body || "" });
       pushRow({
         key: `${a.id}|${e.campaignId}|${e.planId}`,
@@ -1151,85 +1106,78 @@ function activityRows() {
   return rows;
 }
 
-function loadProbeState() {
-  try {
-    const v = JSON.parse(localStorage.getItem("zsw-probe-state") || "{}");
-    probe.lastAt = v.lastAt || {};
-    probe.done = v.done || {};
-    probe.day = v.day || "";
-    probe.baselineDay = v.baselineDay || "";
-    probe.lastSummary = v.lastSummary || null;
-  } catch { /* 坏数据忽略 */ }
-}
-function saveProbeState() {
-  try {
-    localStorage.setItem("zsw-probe-state", JSON.stringify({
-      lastAt: probe.lastAt,
-      done: probe.done,
-      day: probe.day,
-      baselineDay: probe.baselineDay,
-      lastSummary: probe.lastSummary,
-    }));
-  } catch { /* 存储不可用忽略 */ }
-}
 function logProbe(msg) {
   invoke("log_probe", { message: String(msg).slice(0, 500) }).catch(() => {});
 }
-function knownQuiesce() {
-  try {
-    return JSON.parse(localStorage.getItem(KNOWN_KEY) || "{}");
-  } catch {
-    return {};
-  }
-}
-function isQuiesced(id, now = Date.now()) {
-  const k = knownQuiesce()[id];
-  return !!k && (k.quiesceUntil || 0) > now;
-}
-function inLowWindow(d = new Date()) {
-  const h = d.getHours();
-  return h >= 12 && h < 16;
+function probeStatusText() {
+  if (!lastProbeAttempt) return t(state?.activity_probe ? "act.firstProbePending" : "act.neverProbed");
+  const time = new Date(lastProbeAttempt.at).toLocaleTimeString(localeTag(), { hour12: false });
+  if (lastProbeAttempt.outcome === "failed") return t("act.probeFailed", { time });
+  if (lastProbeAttempt.outcome === "cooling") return t("act.probeCooling", { time });
+  return t("act.lastProbe", { time, n: lastProbeAttempt.hits });
 }
 
-function applyProbeResult(item) {
-  const id = item.accountId;
-  const plans = item.plans || [];
-  activities[id] = plans;
-  upsertPlanMeta(plans); // 活动元数据全局缓存：供「已领取」条目复用 campaign_id / 展示位 / 时间窗
-  upsertCatalog(id, plans); // 持久化目录：重启后仍能展示本账号的活动
-  const claimed = claimedState[id]?.plans || [];
-  if (claimed.length) upsertCatalog(id, claimed, true);
-  const ends = plans
-    .map((p) => p.endsAt ?? p.ends_at ?? p.campaign?.endsAt ?? p.campaign?.ends_at ?? 0)
-    .filter(Boolean);
-  if (ends.length) {
-    const known = knownQuiesce();
-    known[id] = { quiesceUntil: Math.max(...ends) };
-    try { localStorage.setItem(KNOWN_KEY, JSON.stringify(known)); } catch { /* ignore */ }
+function activityModalData() {
+  return { rows: activityRows(), version: versionInfo, diag: activityDiag, probeStatus: probeStatusText() };
+}
+
+async function syncActivityProbe() {
+  try {
+    const snapshot = await invoke("activity_probe_snapshot");
+    let changed = false;
+    if (snapshot.lastAttempt && snapshot.lastAttempt.revision > (lastProbeAttempt?.revision || 0)) {
+      lastProbeAttempt = snapshot.lastAttempt;
+      changed = true;
+    }
+    for (const { id } of state?.accounts || []) {
+      const result = snapshot.results[id];
+      const previous = probeRevisions.get(id);
+      if (!result || result.revision <= (previous || 0)) continue;
+      probeRevisions.set(id, result.revision);
+      changed = true;
+      activities[id] = result.plans;
+      upsertPlanMeta(result.plans);
+      upsertCatalog(id, result.plans);
+      if (state.activity_probe && !document.querySelector(".act-mask")) {
+        const visible = new Set(claimablePlansFor(id).map((p) => p.plan_id || p.planId));
+        notifyNewActivities(id, result.plans.filter((p) => visible.has(p.plan_id || p.planId)), true);
+      }
+      if (!previous && state.activity_probe) {
+        claimedProbeQueue = claimedProbeQueue.then(async () => {
+          if (!state?.activity_probe || !state.accounts.some((a) => a.id === id)) return;
+          await fetchClaimed(id);
+          if (state.activity_probe && !document.querySelector(".act-mask")) {
+            notifyNewActivities(id, claimedState[id]?.plans || [], false);
+          }
+          if (!uiLocked()) render();
+          updateActivityModal(activityModalData());
+        }).catch((e) => logProbe("claimed status: " + stripErr(e)));
+      }
+    }
+    if (changed) updateActivityModal(activityModalData());
+  } catch (e) {
+    logProbe("snapshot: " + stripErr(e));
   }
-  notifyNewActivities(id, plans, true);
-  loadVersionStatus(); // 探测后刷新版本快照：空态里要展示「为什么没有」
-  if (!uiLocked()) render();
 }
 
 /// 发现去重与提醒：无论「可领」还是「已领取」，只要是首次见到的活动就弹一次 toast；
 /// 只有可领的才自动打开详情弹框（已领的只提示，避免打断）。
 // 可领活动的提醒去重是「会话级」：每次启动都会对未领取的活动再提醒一次（钉钉未读逻辑），
 // 直到用户领取；已领取的活动则持久去重，只提醒一次。
-let sessionSeen = new Set();
+const sessionSeen = new Set();
 
 function notifyNewActivities(accountId, plans, claimable) {
   if (!accountId || !(plans || []).length) return;
   let persistent = [];
   try { persistent = JSON.parse(localStorage.getItem(SEEN_KEY) || "[]"); } catch { persistent = []; }
-  const persistentSet = new Set(persistent);
+  const persistentSet = new Set(Array.isArray(persistent) ? persistent : []);
   let fresh = 0;
   for (const p of plans) {
     const planId = p.plan_id || p.planId || "";
     if (!planId) continue;
     // 可领 → 会话级去重（每次启动都会再提醒，直到领取）；已领取 → 持久去重（只提醒一次）
     const campaignId = p.campaign?.campaign_id || p.campaign?.campaignId || "";
-    const key = claimable ? `a:${accountId}|${campaignId || planId}` : `c:${campaignId || planId}`;
+    const key = claimable ? `${accountId}|${campaignId}|${planId}` : `c:${campaignId || planId}`;
     const store = claimable ? sessionSeen : persistentSet;
     if (store.has(key)) continue;
     store.add(key);
@@ -1244,19 +1192,9 @@ function notifyNewActivities(accountId, plans, claimable) {
     logProbe(`notify skip(seen) ${accountId} plans=${plans.length} kind=${claimable ? "claimable" : "claimed"}`);
     return;
   }
-  const open = () => {
-    stopTrayFlash();
-    setActivityTip(null);
-    openActivityModal({
-      rows: activityRows().filter((r) => r.accountId === accountId),
-      focusAccount: accountId,
-      version: versionInfo,
-      diag: activityDiag,
-    });
-  };
+  const open = () => actions.openActivity(accountId);
   const firstTitle = plans[0]?.campaign?.title || plans[0]?.name || plans[0]?.plan_id || "";
-  setActivityTip(t("act.tipShort", { title: firstTitle }));
-  flashTray(0); // 持续闪烁，直到用户点开活动详情
+  setActivityTip(firstTitle, !claimable); // 可领活动的托盘提醒由原生探测发出。
   // 前台 → 应用内右下角弹窗（可点击直达详情）；后台/最小化 → 系统通知（否则看不到）
   const msg = t("m.activityNew", { name: accountName(accountId) });
   // 系统通知始终发：窗口最小化、被其他窗口挡住、甚至用户没看屏幕时都能收到。
@@ -1286,145 +1224,6 @@ function notifyNewActivities(accountId, plans, claimable) {
     }
   })();
   logProbe(`new ${accountId} +${fresh} (${claimable ? "claimable" : "claimed"})`);
-}
-
-async function probeOnce(ids, force = false, withClaimed = false) {
-  if (probe.running) return;
-  probe.running = true;
-  try {
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
-      // 后台（最小化/关到托盘）也要探测：否则窗口不在前台时永远收不到活动通知。
-      // 请求节奏仍由 20min+U(0,5min)、账号级 60min、日配额控制，与窗口可见性无关。
-      if (!force && isQuiesced(id)) {
-        logProbe(`skip ${id}（静默期：该账号已有有效期内活动）`);
-        continue;
-      }
-      try {
-        const r = await invokeWithTimeout("activity_probe", { ids: [id] }, 45_000);
-        probe.lastAt[id] = Date.now();
-        probe.done[id] = (probe.done[id] || 0) + 1;
-        const item = (r.items || [])[0];
-        if ((r.skipped || []).includes(id) || !item) {
-          logProbe(`skip ${id}（风控冷却/账号读取失败/未返回）`);
-        } else {
-          const n = (item.plans || []).length;
-          const title = item.plans?.[0]?.campaign?.title || item.plans?.[0]?.name || "";
-          logProbe(`probe ${id} -> ${n} 条${n ? " · " + title : ""}`);
-          probe.lastSummary = { at: Date.now(), hits: n };
-          applyProbeResult(item);
-        }
-        saveProbeState();
-        if (withClaimed) {
-          // 已领账号服务端不再下发活动（marketing 返回 0 条），必须靠 billing/current 补出
-          // 「已领取/待生效」那一条，否则活动会从列表里消失。基线每天只做一次，成本可控。
-          await fetchClaimed(id);
-          notifyNewActivities(id, claimedState[id]?.plans || [], false);
-          if (!uiLocked()) render();
-        }
-      } catch (e) {
-        logClientError(`probe ${id}: ${stripErr(e)}`);
-        logProbe(`error ${id}: ${stripErr(e)}`);
-      }
-      if (i < ids.length - 1) await sleep(rand(PROBE.reqGapMs[0], PROBE.reqGapMs[1]));
-    }
-  } finally {
-    probe.running = false;
-  }
-}
-
-function scheduleProbeRound(delayMs) {
-  clearTimeout(probe.timer);
-  const d = Math.max(1000, delayMs);
-  probe.nextAt = Date.now() + d;
-  probe.timer = setTimeout(() => { probeRound().catch(() => {}); }, d);
-}
-
-// 后台不探测；回到前台补探一次（随机 30–120s，避免"一回到前台就立刻发包"的规律）
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden || !state?.activity_probe || probe.running || probe.roundRunning) return;
-  const remaining = (probe.nextAt || 0) - Date.now();
-  if (remaining > 120_000 || remaining <= 0) {
-    scheduleProbeRound(rand(30_000, 120_000));
-  }
-});
-
-async function probeRound(force = false) {
-  if (!state?.activity_probe || probe.roundRunning) return;
-  probe.roundRunning = true;
-  try {
-  const now = Date.now();
-  const day = new Date().toDateString();
-  if (probe.day !== day) { probe.day = day; probe.done = {}; saveProbeState(); }
-  const ids = (state?.accounts || [])
-    .map((a) => a.id)
-    .filter((id) => {
-      const gap = (probe.done[id] || 0) >= PROBE.perAcctDaily ? PROBE.lowGapMs : PROBE.acctGapMs;
-      return (probe.lastAt[id] || 0) + gap <= now && (force || !isQuiesced(id, now));
-    });
-  const picked = shuffle(ids).slice(0, 2);
-  if (picked.length) {
-    // 每个账号各自独立取 U(0,5min) 延迟（排序后串行），两次请求之间再插 20–90s 随机间隔，
-    // 避免「同一轮两个请求几乎同时发出」这种脚本特征。
-    const delays = picked.map(() => rand(0, PROBE.acctDelayMs)).sort((a, b) => a - b);
-    let waited = 0;
-    for (let i = 0; i < picked.length; i++) {
-      const step = Math.max(0, delays[i] - waited);
-      if (step > 0) await sleep(step);
-      waited += step;
-      await probeOnce([picked[i]], force);
-      if (i < picked.length - 1) {
-        const gap = rand(PROBE.reqGapMs[0], PROBE.reqGapMs[1]);
-        await sleep(gap);
-        waited += gap;
-      }
-    }
-  }
-  // 有候选：按活跃/低活跃窗口排下一轮；无候选（都在间隔/静默/配额内）：5 分钟后复查，
-  // 不空转上游、也不至于把下一轮直接推到 3 小时后。
-  const next = !picked.length
-    ? 5 * 60_000
-    : inLowWindow() ? PROBE.lowGapMs : PROBE.baseMs + Math.random() * PROBE.jitterMs;
-  scheduleProbeRound(next);
-  } finally {
-    probe.roundRunning = false;
-  }
-}
-
-function maybeStartProbe() {
-  if (!state?.activity_probe) {
-    if (probe.timer) { clearTimeout(probe.timer); probe.timer = null; }
-    return;
-  }
-  if (probe.timer || probe.running || probe.roundRunning) return;
-  // 开关打开 / 每次启动 → 立即跑基线；当天已做过完整探测时只补「已领/待生效」状态
-  probeBaseline(new Date().toDateString()).catch(() => {});
-}
-
-/// 启动基线：串行遍历所有账号（1.5–3s 间隔），每账号「探测 marketing + 拉 billing/current」，
-/// 之后才按 20min+抖动、每轮 2 个走。
-/// 每次启动都做完整探测：这是「活动列表 + 已领展示 + 新活动弹窗」的数据基础，
-/// 省掉它会直接表现为「活动 ID 缺失 / 没有弹窗」。
-async function probeBaseline(today) {
-  if (!state?.activity_probe || probe.running || probe.roundRunning) return;
-  probe.roundRunning = true;
-  const ids = (state?.accounts || []).map((a) => a.id);
-  logProbe(`baseline start accounts=${ids.length}`);
-  try {
-    for (let i = 0; i < ids.length; i++) {
-      // force=true：基线无视「静默到 ends_at」——每次启动只做一次（每账号 1 请求），
-      // 否则静默账号在重启后既无展示数据、也不会补进活动目录。
-      await probeOnce([ids[i]], true, true);
-      if (i < ids.length - 1) await sleep(rand(1500, 3000));
-    }
-    probe.baselineDay = today;
-    saveProbeState();
-    if (!uiLocked()) render();
-    logProbe("baseline done");
-  } finally {
-    probe.roundRunning = false;
-    scheduleProbeRound(PROBE.baseMs + Math.random() * PROBE.jitterMs);
-  }
 }
 
 // ---- 到点提醒 + 到点自动领取（独立于「自动领取」总开关）----
@@ -1631,7 +1430,7 @@ function saveCatalog() {
   try { localStorage.setItem(CATALOG_KEY, JSON.stringify(catalog)); } catch { /* ignore */ }
 }
 function upsertCatalog(accountId, plans, claimedHint = false) {
-  let added = 0;
+  let changed = false;
   for (const p of plans || []) {
     const planId = p.plan_id || p.planId || "";
     if (!planId) continue;
@@ -1639,11 +1438,10 @@ function upsertCatalog(accountId, plans, claimedHint = false) {
     const meta = planMeta[planId] || {};
     const k = `${accountId}|${planId}`;
     const prev = catalog[k] || {};
-    if (!prev.planId) added++;
     // 生效时间与其来源必须一起持久化，否则重启后「预计生效」会被误标成「已生效」
     const eff = resolveEffective(p, c || meta);
     const effAt = eff.at ?? prev.effectiveAt ?? meta.effectiveAt ?? null;
-    catalog[k] = {
+    const next = {
       accountId,
       planId,
       campaignId: c?.campaign_id || c?.campaignId || prev.campaignId || meta.campaignId || "",
@@ -1661,9 +1459,12 @@ function upsertCatalog(accountId, plans, claimedHint = false) {
       claimedHint: claimedHint || prev.claimedHint === true,
       firstSeenAt: prev.firstSeenAt || Date.now(),
     };
+    if (JSON.stringify(prev) !== JSON.stringify(next)) {
+      catalog[k] = next;
+      changed = true;
+    }
   }
-  if (added) saveCatalog();
-  return added;
+  if (changed) saveCatalog();
 }
 
 /// 某账号当前可领套餐：刷新结果（preview+marketing）优先，探测结果兜底；按 plan_id 去重。
@@ -1674,10 +1475,12 @@ function claimablePlansFor(id) {
   // 已领取（billing/current）或已标记领取的 plan 不再算可领：
   // 否则探测缓存里的旧条目会让「领取」按钮在领完后依旧显示。
   const claimed = new Set((claimedState[id]?.plans || []).map((p) => p.plan_id).filter(Boolean));
+  const now = Date.now();
   for (const p of [...(claimable[id]?.plans || []), ...(activities[id] || [])]) {
     const pid = p.plan_id || p.planId;
     if (!pid || seen.has(pid)) continue;
-    if (claimed.has(pid) || isMarked(id, pid)) continue;
+    const end = p.endsAt ?? p.ends_at ?? p.campaign?.endsAt ?? p.campaign?.ends_at;
+    if (claimed.has(pid) || isMarked(id, pid) || (end > 0 && end < now)) continue;
     seen.add(pid);
     out.push(p);
   }
@@ -1889,13 +1692,7 @@ function renderInner() {
     : t("btn.refreshClaimTitle");
   const actRows = activityRows();
   const actCount = actRows.filter((r) => r.status === "claimable").length;
-  const lastProbeText = probe.lastSummary?.at
-    ? t("act.lastProbe", {
-      time: new Date(probe.lastSummary.at).toLocaleTimeString(localeTag(), { hour12: false }),
-      n: probe.lastSummary.hits,
-    })
-    : t("act.neverProbed");
-  // 只要列表里有条目（可领 / 已领取 / 已过期），入口就不算「空」
+  const lastProbeText = probeStatusText();
   const actBtnTitle = `${actRows.length ? t("act.title") : t("m.activityNoneHint")} · ${lastProbeText}`;
 
   const dotCls = s.zcode_running ? "run" : s.live_logged_in ? "" : "off";
@@ -2077,7 +1874,6 @@ window.onRenameKey = (e, id) => {
 };
 installDelegation();
 initGlass();
-loadProbeState();
 loadReminders();
 loadMarks();
 loadPlanMeta();
@@ -2141,6 +1937,13 @@ listen("oauth://done", (ev) => {
   }
   toast(t("m.oauthOk", { name: p.name }), "ok", t("m.oauthOkDetail"));
   refresh().then(() => { if (!uiLocked()) { render(); enrollAccounts(); } }).catch(() => {});
+});
+
+listen("activity-probe-updated", () => {
+  syncActivityProbe().then(() => { if (!uiLocked()) render(); });
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) syncActivityProbe().then(() => { if (!uiLocked()) render(); });
 });
 
 listen("tray-activity", () => { actions.openActivity(); });

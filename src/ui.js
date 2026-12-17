@@ -212,11 +212,22 @@ export function activityToast(text, onClick) {
   setTimeout(close, 8000);
 }
 
-/// 活动汇总弹框：分组（可领 / 已领取 / 已过期）+ 可展开详情。
-/// m: { rows, focusAccount }
+let closeActivityModal;
+
+export function updateActivityModal(m) {
+  const mask = document.querySelector(".act-mask");
+  if (mask) renderActivityModal({ ...m, focusAccount: mask.dataset.focusAccount }, mask);
+}
+
 export function openActivityModal(m) {
-  document.querySelector(".act-mask")?.remove();
-  const rows = m?.rows || [];
+  closeActivityModal?.();
+  renderActivityModal(m);
+}
+
+function renderActivityModal(m, existing) {
+  const allRows = m?.rows || [];
+  const accountRows = m?.focusAccount ? allRows.filter((row) => row.accountId === m.focusAccount) : [];
+  const rows = accountRows.length ? accountRows : allRows;
   const groups = [
     { k: "claimable", label: t("act.groupClaimable") },
     { k: "claimed", label: t("act.groupClaimed") },
@@ -247,7 +258,7 @@ export function openActivityModal(m) {
     return t("act.effectivePending");
   };
   const itemHtml = (r) => `
-    <details class="act-item ${r.status}"${m?.focusAccount && r.accountId === m.focusAccount ? " open" : ""}>
+    <details class="act-item ${r.status}" data-key="${esc(r.key)}"${!existing && m?.focusAccount && r.accountId === m.focusAccount ? " open" : ""}>
       <summary>
         <span class="act-name">${esc(r.title || r.planId)}</span>
         <span class="act-acct">${esc(r.accountName)}</span>
@@ -291,16 +302,34 @@ export function openActivityModal(m) {
     })
     .join("") || diagHtml;
 
+  if (existing) {
+    const list = existing.querySelector(".act-list");
+    const expanded = new Set([...list.querySelectorAll("details[open]")].map((el) => el.dataset.key));
+    const scroll = list.scrollTop;
+    list.innerHTML = body;
+    for (const el of list.querySelectorAll("details")) el.open = expanded.has(el.dataset.key);
+    list.scrollTop = scroll;
+    existing.querySelector(".act-probe-status").textContent = m?.probeStatus || "";
+    return;
+  }
+
   const mask = document.createElement("div");
   mask.className = "act-mask";
+  mask.dataset.focusAccount = m?.focusAccount || "";
   mask.innerHTML = `
     <div class="act-panel">
       <div class="act-title">${t("act.title")}</div>
+      <div class="act-probe-status">${esc(m?.probeStatus || "")}</div>
       <div class="act-list">${body}</div>
       <div class="act-actions-row"><button class="btn-ghost act-close">${t("common.close")}</button></div>
     </div>`;
   document.body.appendChild(mask);
-  const close = () => { mask.remove(); document.removeEventListener("keydown", onKey); };
+  const close = () => {
+    mask.remove();
+    document.removeEventListener("keydown", onKey);
+    closeActivityModal = undefined;
+  };
+  closeActivityModal = close;
   const onKey = (e) => { if (e.key === "Escape") close(); };
   // 只在点击遮罩本身时关闭；**不能**在面板上 stopPropagation，
   // 否则面板内 click="actions.xxx()" 的按钮无法冒泡到 document 级事件委托（会点了没反应）。
